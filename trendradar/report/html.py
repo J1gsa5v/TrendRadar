@@ -6,6 +6,7 @@ HTML 报告渲染模块
 """
 
 import json
+import os
 import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Callable
@@ -28,9 +29,82 @@ _EMAIL_DATA_ATTR_RE = re.compile(
     r'\s+data-(?:rank-(?:timeline|source)|copy-query|ai-accent)="[^"]*"'
 )
 _SCRIPT_TAG_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.DOTALL | re.IGNORECASE)
+_EMAIL_STYLE_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.DOTALL | re.IGNORECASE)
+
+# 邮件专用精简样式表：
+# 网页版样式表大量使用 flex / grid / CSS 变量 / 渐变 / clamp() / 媒体查询，
+# 邮件客户端（尤其 Gmail）会整体忽略这些规则，导致报告在收件箱里退化成无样式清单。
+# 这里替换成只含块级布局 + 类选择器 + 纯色的小样式表，体积约 3KB，各客户端均可渲染。
+_EMAIL_CSS = """
+body{margin:0;padding:16px;background:#f4f4f5;color:#1f2937;line-height:1.6;
+font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',Arial,sans-serif;
+-webkit-text-size-adjust:100%}
+.container{max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px}
+.header{background:#4f46e5;color:#ffffff;padding:24px 18px 20px 18px;text-align:center;border-radius:9px 9px 0 0}
+.header-title{font-size:21px;font-weight:700;letter-spacing:1px;margin:0 0 10px 0;color:#ffffff}
+.header-info{font-size:12px;color:#e0e7ff}
+.header-info .info-item{display:inline-block;background:#4338ca;border:1px solid #6366f1;border-radius:5px;padding:3px 8px;margin:0 4px 6px 4px}
+.header-info .info-label{color:#c7d2fe;margin-right:4px}
+.header-info .info-value{color:#ffffff;font-weight:700}
+.header-info .metric-value-hint{color:#c7d2fe}
+.email-toc{display:none}
+.content{padding:16px 16px 2px 16px}
+.word-group{background:#ffffff;border:1px solid #e5e7eb;border-radius:8px;margin:0 0 16px 0}
+.word-header{background:#f5f3ff;border-bottom:1px solid #ddd6fe;padding:9px 12px}
+.word-name{display:inline-block;font-size:15px;font-weight:700;color:#4c1d95}
+.word-info{display:inline-block;margin-left:8px}
+.word-count,.word-index{display:inline-block;font-size:11px;color:#7c3aed;margin-left:6px}
+.news-item{padding:9px 12px;border-bottom:1px solid #f3f4f6}
+.news-item.new{background:#fffdf5}
+.news-number{display:inline-block;width:16px;font-size:11px;color:#9ca3af;vertical-align:top}
+.news-content{display:inline-block;width:86%;vertical-align:top}
+.news-header{font-size:11px;color:#6b7280;margin-bottom:3px}
+.source-name{color:#374151;font-weight:600}
+.rank-num{margin-left:6px;color:#6b7280}
+.rank-num.top{color:#dc2626;font-weight:700}
+.rank-num.high{color:#ea580c;font-weight:600}
+.count-info{margin-left:6px;color:#9ca3af}
+.trend-email-glyph{margin-left:4px;font-size:11px}
+.trend-up .trend-email-glyph{color:#dc2626}
+.trend-down .trend-email-glyph{color:#059669}
+.trend-new .trend-email-glyph{color:#2563eb}
+.news-title{font-size:14px;line-height:1.5}
+.news-link{color:#111827;text-decoration:none;font-weight:500}
+.rss-item{padding:9px 12px;border-bottom:1px solid #f3f4f6}
+.rss-title{font-size:14px;line-height:1.5}
+.rss-link{color:#111827;text-decoration:none;font-weight:500}
+.rss-meta,.rss-meta-left{font-size:11px;color:#9ca3af;margin-top:3px}
+.rss-author,.rss-time{margin-right:6px}
+.badge-new{display:inline-block;background:#ef4444;color:#ffffff;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:6px}
+.feed-group{border:1px solid #e5e7eb;border-radius:8px;margin:0 0 14px 0}
+.feed-header{background:#ecfdf5;padding:9px 12px;border-bottom:1px solid #d1fae5}
+.feed-name{font-size:14px;font-weight:700;color:#065f46}
+.feed-count{font-size:11px;color:#059669;margin-left:6px}
+.group-dot{display:inline-block;width:7px;height:7px;border-radius:4px;background:#10b981;margin-right:6px}
+.dot-rss{background:#10b981}
+.rss-section-header,.section-heading-left{padding:4px 2px 12px 2px}
+.rss-section-title,.section-heading-left{font-size:15px;font-weight:700;color:#111827}
+.rss-section-count{font-size:11px;color:#6b7280;margin-left:6px}
+.section-divider{border-top:1px solid #e5e7eb;margin:8px 0 14px 0}
+.info-item{display:inline-block;background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;padding:6px 10px;margin:0 6px 6px 0}
+.info-label{font-size:11px;color:#6b7280;margin-right:4px}
+.info-value{font-size:13px;font-weight:700;color:#111827}
+.footer{padding:12px 16px 18px 16px;text-align:center;font-size:11px;color:#9ca3af}
+.project-name{font-weight:600;color:#6b7280}
+.footer-link{color:#7c3aed;text-decoration:none}
+"""
+
+# 邮件顶部「查看完整报告」按钮：用内联样式，确保各客户端可渲染
+_EMAIL_BUTTON_TEMPLATE = (
+    '<div style="padding:16px 16px 0 16px;text-align:center;">'
+    '<a href="{url}" target="_blank" style="display:inline-block;background:#4f46e5;'
+    'color:#ffffff;font-size:14px;font-weight:600;text-decoration:none;'
+    'padding:10px 24px;border-radius:6px;">查看完整报告 →</a>'
+    "</div>"
+)
 
 
-def prepare_html_for_email(html_content: str) -> str:
+def prepare_html_for_email(html_content: str, report_url: Optional[str] = None) -> str:
     """将网页版 HTML 报告净化为高兼容、轻量的邮件专用 HTML。
 
     邮件客户端普遍剥离 JavaScript，且部分客户端会过滤 CSS 或在超过 102KB（如 Gmail）
@@ -38,8 +112,10 @@ def prepare_html_for_email(html_content: str) -> str:
     1. 移除全部 <script> 及仅浏览器可用的交互控件（导出按钮、宽屏/暗色开关、
        搜索框、区域切换按钮栏、热榜/独立区/联网搜索 Tab 栏、悬浮工具栏、动态水印、
        排名变化轨迹浮层数据等）；
-    2. 移除 wide-mode / dark-mode 等邮件无效 CSS，显著缩小邮件体积避免 Gmail 截断；
-    3. 释放零 JS 的纯静态锚点目录条（.email-toc），确保全部主题和分区纵向完整展开可见。
+    2. 整段替换样式表为邮件安全版本（纯块级布局 + 类选择器 + 纯色，无 flex/grid/
+       渐变/CSS 变量），避免 Gmail 等客户端整体丢弃样式，同时把体积压到 ~75KB；
+    3. 在正文顶部插入「查看完整报告」按钮（report_url 或环境变量
+       TREND_RADAR_REPORT_URL，未配置则不插入）。
     """
     if not html_content:
         return html_content
@@ -50,9 +126,52 @@ def prepare_html_for_email(html_content: str) -> str:
     cleaned = _EMAIL_DATA_ATTR_RE.sub("", cleaned)
     # 兜底移除任何残留脚本标签（兼容外部传入或旧版生成的 HTML 文件）
     cleaned = _SCRIPT_TAG_RE.sub("", cleaned)
+
+    # 整段替换样式表：网页版样式表对邮件客户端基本无效，且体积占 37KB 左右
+    cleaned = _EMAIL_STYLE_RE.sub(
+        lambda _m: "<style>%s</style>" % _EMAIL_CSS, cleaned, count=1
+    )
+
+    # 顶部「查看完整报告」按钮
+    url = (report_url or "").strip()
+    if not url:
+        url = os.environ.get("TREND_RADAR_REPORT_URL", "").strip()
+    if url:
+        button = _EMAIL_BUTTON_TEMPLATE.format(url=html_escape(url))
+        marker = '<div class="content">'
+        if marker in cleaned:
+            cleaned = cleaned.replace(marker, marker + button, 1)
+        else:
+            cleaned = cleaned.replace("</head>", "</head>" + button, 1)
+
     # 压缩多余连续空行，进一步减小邮件体积
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+
+    # 兜底：内容特别多的一天可能仍超过邮箱截断线（Gmail 102KB），
+    # 超过 96KB 就在末尾裁掉超出的新闻条目，并提示去网页版看全量。
+    limit = 96 * 1024
+    if len(cleaned.encode("utf-8")) > limit:
+        probe = 0
+        bytes_acc = 0
+        safe_cut = -1
+        for m in re.finditer(r'<div class="news-item', cleaned):
+            bytes_acc = len(cleaned[: m.start()].encode("utf-8"))
+            if bytes_acc > limit:
+                break
+            safe_cut = m.start()
+        if safe_cut > 0:
+            notice = (
+                '<div style="margin:0 0 16px 0;padding:12px;background:#fef3c7;'
+                'border:1px solid #fde68a;border-radius:6px;font-size:13px;color:#92400e;">'
+                "本封邮件内容较长，已折叠后面部分条目，完整清单请点上方按钮查看网页版。</div>"
+            )
+            kept = cleaned[:safe_cut] + notice
+            # 按实际未闭合的 div 数量补齐，避免邮件客户端排版错乱
+            open_divs = kept.count("<div") - kept.count("</div>")
+            kept += "</div>" * max(0, open_divs) + "\n</body>\n</html>\n"
+            cleaned = kept
     return cleaned
+
 
 
 def render_html_content(
