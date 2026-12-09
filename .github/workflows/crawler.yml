@@ -35,7 +35,7 @@ on:
     #   "15 * * * *"     → 每小时第15分钟 / minute 15 every hour
     #   "30 0-14 * * *"  → 北京时间 8:00-22:00 每小时第30分钟 / Beijing 8am-10pm
     #
-    - cron: "33 0,12 * * *"
+    - cron: "33 * * * *"
 
   workflow_dispatch:
 
@@ -166,6 +166,8 @@ jobs:
           S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
           S3_ENDPOINT_URL: ${{ secrets.S3_ENDPOINT_URL }}
           S3_REGION: ${{ secrets.S3_REGION }}
+          # 邮件/推送里的「查看完整报告」按钮地址（Cloudflare Pages 部署后的网址）
+          TREND_RADAR_REPORT_URL: https://trendradar-dj5.pages.dev
           GITHUB_ACTIONS: true
         run: uv run python -m trendradar
 
